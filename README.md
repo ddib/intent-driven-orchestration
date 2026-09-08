@@ -1,127 +1,144 @@
+# Intent-Driven Orchestration —  CPU Profiling Actuator
 
-# Intent Driven Orchestration Planner
+> **Reviewer note:** This repository contains the CPU-profiling actuator described in the associated paper submission.
+---
 
-![planner.png](planner.png)
+## Overview
 
-Today’s container orchestration engine solutions promote a model of requesting a specific quantity of resources (e.g.
-number of vCPUs.), a quantity range (e.g. min/max number of vCPUs) or not specifying them at all, to support the
-appropriate placement of workloads. This applies at the Cloud and at the Edge using [Kubernetes](https://kubernetes.io/)
-or [K3s](https://k3s.io/) (although the concept is not limited to Kubernetes based systems). The end state for the
-resource allocation is declared, but that state is an imperative definition of what resources are required. This model
-has proven effective, but has a number of challenges:
+This repository introduces the **CPU-profiling actuator**, the component responsible for selecting and applying CPU configuration profiles at runtime in response to declared SLOs.
 
-* experience shows that often suboptimal information is declared leading to over allocating resource or sub-optimal
-  performance,
-* these declarations have context that the users needs to understand, but often do not (e.g. resource requests do not
-  dynamically change based on the chosen instance type that underpins a cluster).
+- **Location:** `plugins/cpu_profile/, pkg/planner/actuators/profiling/`
 
-This project proposes a new way to do orchestration – moving from an imperative model to an intent driven way, in which
-the user express their intents in form of objectives (e.g. as required latency, throughput, or reliability targets) and
-the orchestration stack itself determines what resources in the infrastructure are required to fulfill the objectives.
-This new approach will continue to benefit from community investments in  _**scheduling**_ (determining **when & where**
-to place workloads) and be augmented with a continuous running **_planning_** loop determining **what/how** to configure
-in the system.
+The actuator plugs into the existing Intent-Driven Orchestration (IDO) MAPE-K loop at three points:
+ 
+| MAPE-K phase | Actuator interface operation | Role |
+|---|---|---|
+| Analyze | `NextState` | Given current telemetry and the set of available CPU profiles, selects the next target profile using a prediction model and filtering logic. |
+| Execute | `Perform` | Applies the selected profile by updating the pod's node-affinity configuration so the workload runs under the new CPU profile. |
+| Knowledge | `Effect` | Optional retraining trigger invoked by the planner periodically or on-demand to update the underlying prediction models based on new observations. |
+ 
+CPU profiles are defined in the actuator configuration file (`plugins/cpu_profile/cpu-profile-actuator-plugin.yaml`). Each profile specifies an identifier, a CPU manager strategy, a node affinity mode, and a set of key-value pairs mapping to Kubernetes node labels.
 
-While this repository holds the planning component implementation it is key to note that it works closely together with
-schedulers, the observability and potentially analytics stacks. It is key that those schedulers are fed with the right
-information to make their placement decisions.
+---
 
-The planning component is essential for enabling Intent Driven Orchestration (IDO), as it will break down the higher-
-level objectives (e.g. a latency compliance targets) into dynamic actionable plans (e.g. policies for platform resource
-allocation, dynamic vertical & horizontal scaling, etc.). This enables hierarchical controlled systems in which Service
-Level Objectives(SLOs) are broken down to finer grained goal settings for the platform. A key input to the planning
-components, to determine the right set of actions, are the models that describe workload behaviour and the platform
-effects on the associated Quality of Service (QoS).
+## Examples
+ 
+An example manifest demonstrating how to deploy an application including CPU profile assignment is provided at:
+ 
+```
+examples/example_deployment_cpu_profile_actuator.yaml
+```
+ 
+ This assumes the CPU profiling actuator is enabled. 
 
-The initial goal is to focus on managing the QoS of a set of instances of a workload. Subsequently, the goals are 
-expected to shift to End-to-End (E2E) management of QoS parameters in multi-tenant environments with mixed criticality.
-It is also a goal that the planning components will be easily extended and administrators will have the ability to swap 
-in and out functionality through a plugin model. The architecture is intended to be extensible to support  proactive 
-planning and coordination between planners to fulfill overarching intents. It is expected that the imperative model and
-an Intent Driven Orchestration model will coexist.
+---
+ 
 
-## Example
+## Usage
 
-To see the benefit of this model please review the deployment and associated objective manifest files:
 
-* The Deployment [spec](artefacts/examples/example_deployment.yaml) only defines which container image to use (hence
-  fully abstracted from platform resources. This is different but still analogous to Serverless methodology).
-* The Objective [spec](artefacts/examples/example_intent.yaml) defines a P-95 latency compliance target of less than
-  4ms as measured by e.g. a Service Mesh and requests an availability target of 2 nines (i.e. 99% availability).
+### 1. Cluster Setup
 
-## Running the planning component
+CPU profiles represent distinct node configurations within the cluster, arising from differences in hardware, CPU manager policy, or system settings. Before deploying the actuator, nodes must be labeled in Kubernetes according to their CPU profile. Each node carries exactly one profile; multiple nodes may share the same profile.
 
-Step 1) add the CRDs:
+The actuator uses these labels to enforce profile transitions at runtime through Kubernetes node-affinity rules. No modifications to the Kubernetes scheduler or core control-plane components are required.
 
-    $ k apply -f artefacts/intents_crds_v1alpha1.yaml
 
-Step 2) deploy the planner (make sure to adapt the configs to your environment):
+### 2. Configuration
 
-    $ k create ns ido
-    $ k apply -n ido -f artefacts/deploy/manifest.yaml
+The actuator is configured via `plugins/cpu_profile/cpu-profile-actuator-plugin.yaml`, which defines the set of CPU profiles available in the cluster alongside standard actuator settings.
 
-Step 3) deploy the actuators of interest using:
+| Key | Value | Description |
+|---|---|---|
+| `id` | `<int>` | IDs start from 1 and must be sequential (no gaps). Lower IDs indicate more cost-effective profiles. |
+| `name` | `<string>` | Optional. Used for identification purposes only. |
+| `cpu_manager` | `0` | CPU manager identifier. Currently supports vanilla Kubernetes CPU manager only (value: 0). |
+| `affinity` | `0` \| `1` | Node affinity mode: `1` (required) enforces hard placement constraints; `0` (preferred) allows flexible scheduling to avoid resource blocking. |
+| `settings` | `{<string>: <string>}` | Key-value pairs matching Kubernetes node labels. Must be unique across all profiles to avoid conflicts. |
 
-    $ k apply -n ido -f plugins/<name>/<name>.yaml
+**Example profile definition:**
+ 
+```yaml
+{
+  "id": 1,
+  "name": "default",
+  "cpu_manager": 0,
+  "affinity": 1,
+  "settings": {}
+}
+```
 
-These steps should be followed by setting up your default profiles (if needed).
+---
 
-We recommend the usage of a service mesh like [Linkerd](https://linkerd.io/) or [Istio](https://istio.io/) to ensure 
-robust authentication, encryption and monitoring capabilities for the subcomponents of the planning framework 
-themselves. After creating the namespace, <enable auto-injection; For Linkerd do:
+> **Note on prediction models:** The actuator interface operations
+> `NextState`, `Perform`, and `Effect` are included in this repository.
+> The workload-specific scripts implementing model training and inference
+> — called by `NextState` and `Effect` — are not included in this public
+> release, as they are coupled to the experimental hardware
+> configuration and workload used in the evaluation. Adapting the actuator
+> to a new setting requires implementing these scripts for the target
+> workload and hardware profiles, following the interface contract defined
+> in the codebase.
 
-    $ k annotate ns ido linkerd.io/inject=enabled
 
-or for Istio use:
+---
 
-    $ k label namespace ido istio-injection=enabled --overwrite
+## About Intent-Driven Orchestration (IDO)
 
-For more information on running and configuring the planner see the [getting started](docs/getting_started.md) guide.
+This actuator is designed as a plugin for the Intent-Driven Orchestration (IDO) framework. IDO implements a planner-actuator architecture realizing a MAPE-K autonomic control loop in which users declare high-level performance objectives (intents) and the orchestration stack determines the infrastructure actions required to satisfy them.
 
-## Internals
+### Running the planning component
 
-There are three key packages enabling the Intent Driven Orchestration model:
+**Step 1)** Add the CRDs:
 
-1. The framework which enables the continuous running feedback loop monitoring the workload resources and matching the
-   current to the desired states of the objectives in the systems.
-2. The planning component which actively works on tuning resource requirements to bring the current state of the
-   objectives closer to the desired states.
-3. A set of actuators which enable the planner to:
-    * predict the effect an orchestration activity has,
-    * perform that action if required and,
-    * (optionally) re-calculates/re-training the underling model that enables the earlier mentioned prediction.
+```
+$ k apply -f artefacts/intents_crds_v1alpha1.yaml
+```
 
-Documentation and implementation notes for these components can be found here:
+**Step 2)** Deploy the planner (adapt configs to your environment; do not
+use the default namespace):
 
-* Framework - [general notes on the framework](docs/framework.md)
-* Planner - [general notes on planner & A* planner](docs/planner.md)
-* Actuators - [notes on implementing actuators](docs/actuators.md)
+```
+$ k create ns ido
+$ k apply -n ido -f artefacts/deploy/manifest.yaml
+```
 
-Furthermore, notes on the pluggability can be found [here](docs/pluggability.md) and general design notes can be
-found [here](docs/design_doc.md).
+**Step 3)** Deploy the actuators of interest, e.g. the CPU profiling
+actuator:
 
-## Communication and contribution
+```
+$ k apply -n ido -f plugins/cpu_profile/cpu-profile-actuator-plugin.yaml
+```
 
-Report a bug by [filing a new issue](https://github.com/intel/Intent-Driven-Orchestration/issues).
+These steps should be followed by setting up your default CPU profiles
+(see [Configuration](#2-configuration) above).
 
-Contribute by [opening a pull request](https://github.com/intel/Intent-Driven-Orchestration/pulls). Please also see
-[CONTRIBUTING](CONTRIBUTING.md) for more information.
+We recommend using a service mesh (e.g. Linkerd or Istio) for robust
+authentication, encryption, and monitoring across the planning framework's
+subcomponents. After creating the namespace, enable auto-injection — for
+Linkerd:
 
-Learn [about pull requests](https://help.github.com/articles/using-pull-requests/).
+```
+$ k annotate ns ido linkerd.io/inject=enabled
+```
 
-**Reporting a Potential Security Vulnerability:** If you have discovered potential security vulnerability in
-Intent-Driven Orchestration, please send an e-mail to secure@intel.com. For issues related to Intel Products, please
-visit [Intel Security Center](https://security-center.intel.com).
+or for Istio:
 
-It is important to include the following details:
+```
+$ k label namespace ido istio-injection=enabled --overwrite
+```
 
-* The projects and versions affected
-* Detailed description of the vulnerability
-* Information on known exploits
+### Internals
 
-Vulnerability information is extremely sensitive. Please encrypt all security vulnerability reports using our
-[PGP key](https://www.intel.com/content/www/us/en/security-center/pgp-public-key.html).
+There are three key packages enabling the Intent-Driven Orchestration
+model:
 
-A member of the Intel Product Security Team will review your e-mail and contact you to collaborate on resolving the
-issue. For more information on how Intel works to resolve security issues, see:
-[vulnerability handling guidelines](https://www.intel.com/content/www/us/en/security-center/vulnerability-handling-guidelines.html).
+- The **framework**, which runs the continuous feedback loop monitoring
+  workload resources and matching current to desired objective states.
+- The **planning component**, which actively tunes resource requirements
+  to bring the current state of the objectives closer to the desired
+  states.
+- A set of **actuators**, which enable the planner to predict the effect
+  an orchestration activity will have, perform that action if required,
+  and (optionally) re-calculate/re-train the underlying prediction model via the `Effect` operation.
+
